@@ -4,7 +4,9 @@ The KVM server reads the keyboards and mice itself, so remapping a key has
 to happen there: a binding makes one key or button send other key codes
 instead (to the active computer), e.g. a mouse's side button sending
 Control+Super+Right for the next virtual desktop, or a hotkey from the KVM
-setup. The server reads ~/.config/deskflow-headless/bindings.json again on
+setup. A binding can also scroll: "ScrollUp" and "ScrollDown" in what it
+sends become wheel clicks (`wheel` in bindings.json), which turns a
+keyboard's volume knob into a scroll wheel. The server reads ~/.config/deskflow-headless/bindings.json again on
 the next press after it changes.
 
 Which key was pressed comes from the server too: while the "identify" file
@@ -35,7 +37,7 @@ KEY_CODES: dict[str, int] = {
     "AltGr": 100, "Home": 102, "Up": 103, "PageUp": 104, "Left": 105, "Right": 106, "End": 107, "Down": 108,
     "PageDown": 109, "Insert": 110, "Delete": 111, "AudioMute": 113, "AudioLowerVolume": 114,
     "AudioRaiseVolume": 115, "Pause": 119, "Super": 125, "Menu": 127, "AudioNext": 163, "AudioPlay": 164,
-    "AudioPrev": 165, "Print": 99,
+    "AudioPrev": 165, "Print": 99, "Calculator": 140,
     "MouseLeft": 272, "MouseRight": 273, "MouseMiddle": 274, "MouseBack": 275, "MouseForward": 276,
     "MouseSide2": 277, "MouseExtra2": 278, "MouseTask": 279,
 }
@@ -57,6 +59,9 @@ ALIASES = {"ctrl": "Control", "win": "Super", "meta": "Super", "cmd": "Super", "
 _BY_LOWER = {name.lower(): name for name in KEY_CODES}
 _NAME_OF = {code: name for name, code in KEY_CODES.items()}
 HIDPP_NAMES = {0xC3: "Thumb button", 0xC4: "Wheel mode button", 0xD7: "Gesture button"}
+# Not keys: wheel clicks a binding sends (the KVM server's "wheel", positive up).
+WHEEL_NAMES = {"scrollup": 1, "scrolldown": -1}
+MAX_WHEEL = 10
 
 
 class BindingError(ValueError):
@@ -75,6 +80,25 @@ def parse_combo(text: str) -> list[int]:
             raise BindingError(f'Unknown key "{part}".')
         codes.append(KEY_CODES[name])
     return codes
+
+
+def parse_sends(text: str) -> tuple[list[int], int]:
+    """'Control+ScrollUp' -> (key codes, wheel clicks)."""
+    parts = [p.strip() for p in str(text).split("+") if p.strip()]
+    wheel = sum(WHEEL_NAMES.get(p.lower(), 0) for p in parts)
+    keys = "+".join(p for p in parts if p.lower() not in WHEEL_NAMES)
+    if not keys:
+        if not wheel:
+            raise BindingError("Type what to send, e.g. Control+Super+Right or ScrollUp.")
+        return [], wheel
+    return parse_combo(keys), wheel
+
+
+def sends_name(send: list, wheel: int) -> str:
+    names = [input_name(c) for c in send if isinstance(c, int)]
+    if wheel:
+        names += ["ScrollUp" if wheel > 0 else "ScrollDown"] * abs(wheel)
+    return "+".join(names)
 
 
 def input_name(code: int) -> str:
@@ -103,10 +127,11 @@ def read() -> dict:
     """The bindings, named, and the last input the server reported."""
     bindings = []
     for b in _data().get("bindings", []):
-        if isinstance(b, dict) and isinstance(b.get("code"), int) and isinstance(b.get("send"), list):
+        if isinstance(b, dict) and isinstance(b.get("code"), int) and isinstance(b.get("send", []), list):
+            wheel = b.get("wheel") if isinstance(b.get("wheel"), int) else 0
+            send = b.get("send", [])
             bindings.append({"device": str(b.get("device", "")), "code": b["code"], "input": input_name(b["code"]),
-                             "send": b["send"], "sends": "+".join(input_name(c) for c in b["send"]
-                                                                  if isinstance(c, int)),
+                             "send": send, "wheel": wheel, "sends": sends_name(send, wheel),
                              "label": str(b.get("label", ""))})
     try:
         status = json.loads((kvm.engine_dir() / "status.json").read_text())
@@ -125,9 +150,10 @@ _lock = threading.Lock()
 
 
 def save(bindings) -> str:
-    """Replaces the bindings (the remaps stay). Each is {device (part of a
-    device's name, "" for any), code (the input), send: [codes] or keys:
-    "Control+Super+Right", label}."""
+    """Replaces the bindings (the remaps stay). Each is {device (a device's
+    full name, as the KVM server reports it; "" for any), code (the input),
+    send: [codes] and wheel: clicks, or keys: "Control+Super+Right" /
+    "ScrollUp", label}."""
     if not isinstance(bindings, list) or len(bindings) > MAX_BINDINGS:
         raise BindingError(f"bindings is a list (at most {MAX_BINDINGS})")
     out, seen = [], set()
@@ -141,15 +167,25 @@ def save(bindings) -> str:
         # evdev codes, or 0x1000 + control id for Logitech controls over HID++
         if not isinstance(code, int) or isinstance(code, bool) or not 0 < code < 0x2000:
             raise BindingError(f"bad input code: {code!r}")
-        send = parse_combo(b["keys"]) if b.get("keys") else b.get("send")
-        if not (isinstance(send, list) and 0 < len(send) <= 8
+        if b.get("keys"):
+            send, wheel = parse_sends(b["keys"])
+        else:
+            send, wheel = b.get("send", []), b.get("wheel", 0)
+        if not (isinstance(send, list) and len(send) <= 8
                 and all(isinstance(c, int) and not isinstance(c, bool) and 0 < c < 0x300 for c in send)):
-            raise BindingError("each binding sends 1 to 8 keys or buttons")
+            raise BindingError("each binding sends up to 8 keys or buttons")
+        if not isinstance(wheel, int) or isinstance(wheel, bool) or abs(wheel) > MAX_WHEEL:
+            raise BindingError(f"wheel is a number of clicks, -{MAX_WHEEL} to {MAX_WHEEL}")
+        if not send and not wheel:
+            raise BindingError("each binding sends a key, a button or a scroll")
         if (device, code) in seen:
             raise BindingError(f"{input_name(code)} on {device or 'any device'} is bound twice")
         seen.add((device, code))
-        label = str(b.get("label") or "+".join(input_name(c) for c in send))[:80]
-        out.append({"device": device, "code": code, "send": send, "label": label})
+        label = str(b.get("label") or sends_name(send, wheel))[:80]
+        entry = {"device": device, "code": code, "send": send, "label": label}
+        if wheel:
+            entry["wheel"] = wheel
+        out.append(entry)
     with _lock:
         data = _data()
         data["bindings"] = out

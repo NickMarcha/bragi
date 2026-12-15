@@ -781,7 +781,7 @@
   async function saveBindings(list) {
     say("bindings", "Saving…");
     try {
-      const out = list.map((b) => ({ device: b.device, code: b.code, send: b.send, keys: b.keys, label: b.label }));
+      const out = list.map((b) => ({ device: b.device, code: b.code, send: b.send, wheel: b.wheel, keys: b.keys, label: b.label }));
       bindings = await call("POST", "/kvm/bindings", { bindings: out });
       say("bindings", bindings.note);
       renderBindings();
@@ -845,7 +845,8 @@
         el("button", { type: "button", onclick: startCapture }, "Press a different one")),
       el("div", { class: "kvm-row" }, el("span", {}, "Send instead"), send),
       el("div", { class: "kvm-chips" }, pick("Next virtual desktop", "Control+Super+Right"),
-        pick("Previous virtual desktop", "Control+Super+Left"), ...hotkeyPicks),
+        pick("Previous virtual desktop", "Control+Super+Left"), pick("Scroll up", "ScrollUp"),
+        pick("Scroll down", "ScrollDown"), ...hotkeyPicks),
       el("label", {}, only, " Only on this device"),
       el("div", { class: "dialog-actions" },
         el("button", { type: "button", class: "primary", onclick: async () => {
