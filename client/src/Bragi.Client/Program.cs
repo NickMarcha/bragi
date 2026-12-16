@@ -18,6 +18,13 @@ class Program
         VelopackApp.Build().Run();
         WorkingDirectory.LeaveInstallDir();
 
+        // Another tray is running in this session: leave it be.
+        using var instance = SingleInstance.TryAcquire(SingleInstance.Name, TimeSpan.FromSeconds(10));
+        if (instance is null)
+        {
+            return;
+        }
+
         BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
     }
 

@@ -82,6 +82,11 @@ each value) and run `systemctl --user enable --now bragi-roc-link.service`.
 4. Turn on "Start at Login" (a value under
    `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
 
+From 0.1.38 only one tray runs per login session. A second start, from the
+Start menu, the Run key or a watchdog, waits up to 10 seconds for the first
+to exit and then quits without touching the hub or VBAN. The same goes for
+Linux. Logic in `SingleInstance.cs`.
+
 The settings live in `%APPDATA%\bragi-client\link.env`, in the same
 `KEY=VALUE` format as Linux. The audio goes through WASAPI (NAudio) and is
 sent as VBAN.
