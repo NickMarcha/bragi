@@ -57,6 +57,9 @@ BATTERY_SECONDS = 15 * 60
 REQUEST_TIMEOUT = 1.0
 ACK_TIMEOUT = 2.0
 WRITE_TRIES = 3
+# A settings reply is 10 packets over the radio, and one can go missing
+# (seen on sagehub): a read that comes back short is asked again once.
+READ_TRIES = 2
 # The web driver's slider: 0.5 to 20 minutes in half-minute steps, or never (0).
 MAX_SLEEP_MINUTES = 20
 EVENTS_KEPT = 100
@@ -163,18 +166,22 @@ class Link:
             self._waiting = None
 
     async def _read(self, command: int, timeout: float) -> bytes | None:
-        parts: dict[int, bytes] = {}
+        for _ in range(READ_TRIES):
+            parts: dict[int, bytes] = {}
 
-        def match(packet, future) -> bool:
-            cmd, count, sequence, payload = packet
-            if cmd != command:
-                return False
-            parts[sequence] = payload
-            if all(i in parts for i in range(max(count, 1))):
-                future.set_result(b"".join(parts[i] for i in range(max(count, 1))))
-            return True
+            def match(packet, future) -> bool:
+                cmd, count, sequence, payload = packet
+                if cmd != command:
+                    return False
+                parts[sequence] = payload
+                if all(i in parts for i in range(max(count, 1))):
+                    future.set_result(b"".join(parts[i] for i in range(max(count, 1))))
+                return True
 
-        return await self._send(request(command), match, timeout)
+            answer = await self._send(request(command), match, timeout)
+            if answer is not None:
+                return answer
+        return None
 
     async def _write_packet(self, frame: bytes) -> bool:
         def match(packet, future) -> bool:
@@ -189,10 +196,10 @@ class Link:
             await asyncio.sleep(0.1 * attempt)
         return False
 
-    async def read(self, command: int, timeout: float = REQUEST_TIMEOUT) -> bytes | None:
+    async def read(self, command: int, timeout: float | None = None) -> bytes | None:
         """The joined payload of a read, or None if the keyboard didn't answer."""
         async with self._lock:
-            answer = await self._read(command, timeout)
+            answer = await self._read(command, REQUEST_TIMEOUT if timeout is None else timeout)
         self._answered(answer is not None, command)
         return answer
 
@@ -224,12 +231,13 @@ class Link:
             return
         kind, value = payload[0], payload[1]
         if kind == NOTICE_LINK:
-            awake = value == 1
-            if awake != self.awake:
-                self.awake = awake
-                self._event("awake" if awake else "asleep")
-                if awake:
-                    self.on_wake()
+            # Every one is logged, repeats too: after a power cycle the
+            # dongle may say "awake" while Bragi already thought so, and a
+            # reconnect is what the #179 log is after.
+            self.awake = value == 1
+            self._event("awake" if self.awake else "asleep")
+            if self.awake:
+                self.on_wake()
         elif kind == NOTICE_BATTERY:
             self._set_battery(value)
 

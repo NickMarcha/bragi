@@ -30,6 +30,13 @@ SETTINGS = [
 DESCRIPTOR = bytes.fromhex("0602ff0902a101851315002600ff7508951309028100090291 00c0".replace(" ", ""))
 
 
+@pytest.fixture(autouse=True)
+def quick(monkeypatch):
+    """The simulated dongle answers at once; only lost replies wait."""
+    monkeypatch.setattr(mchose, "REQUEST_TIMEOUT", 0.1)
+    monkeypatch.setattr(mchose, "ACK_TIMEOUT", 0.05)
+
+
 def frames(lines):
     return [bytes.fromhex(line.replace(" ", "")) for line in lines]
 
@@ -155,12 +162,12 @@ def test_sleep_and_wake_notices_are_logged_and_a_wake_reads_the_battery():
     woke = []
     link.on_wake = lambda: woke.append(True)
     link.feed(notice(mchose.NOTICE_LINK, 1))
-    link.feed(notice(mchose.NOTICE_LINK, 1))  # no change: no second event
+    link.feed(notice(mchose.NOTICE_LINK, 1))  # a reconnect: logged too
     link.feed(notice(mchose.NOTICE_BATTERY, 0x57))
     link.feed(notice(mchose.NOTICE_LINK, 0))
-    assert [e["event"] for e in link.events] == ["awake", "asleep"]
+    assert [e["event"] for e in link.events] == ["awake", "awake", "asleep"]
     assert link.awake is False and link.battery["percent"] == 0x57
-    assert woke == [True]
+    assert woke == [True, True]
 
 
 def test_a_silent_keyboard_that_said_it_was_awake_is_flagged_once(caplog):
@@ -277,3 +284,26 @@ def test_a_silent_keyboard_is_not_written_to():
 def test_sleep_times_outside_the_drivers_slider_are_refused(minutes):
     with pytest.raises(ValueError):
         mchose.sleep_value(minutes)
+
+
+def test_a_settings_reply_missing_a_packet_is_asked_again():
+    dongle, link = make_link()
+    real_write = dongle.write
+    lost = []
+
+    def lossy(message):
+        if message[1] == mchose.CMD_SETTINGS and not lost:
+            lost.append(True)
+            loop = asyncio.get_running_loop()
+            for frame in settings_reply(bytes(dongle.block))[:-1]:  # the last one never arrives
+                loop.call_soon(link.feed, frame)
+            dongle.sent.append(bytes(message))
+            return
+        real_write(message)
+
+    dongle.write = lossy
+    link._write = lossy
+    asyncio.run(link.read_settings())
+    assert link.sleep_minutes == 0 and link.answering is True
+    assert [m[1] for m in dongle.sent] == [0x44, 0x44]
+    assert all(e["event"] != "no answer" for e in link.events)
