@@ -687,6 +687,23 @@ def mchose_keyboards():
     return {"devices": mchose.manager.devices() if mchose.manager else []}
 
 
+@app.post("/keyboards/mchose/sleep")
+async def mchose_sleep(request: Request):
+    """Set the sleep timer: {"minutes": 0 for never, or 0.5 to 20}, optional "node"."""
+    body = await request.json()
+    if mchose.manager is None:
+        raise HTTPException(503, "MCHOSE keyboards aren't running in this Bragi.")
+    try:
+        await mchose.manager.set_sleep(body["minutes"], body.get("node"))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(400, str(exc) or "minutes") from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except mchose.WriteError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return mchose_keyboards()
+
+
 # --- the controller test (app/gamepad.py) ---
 
 def _hub() -> gamepad.Hub:

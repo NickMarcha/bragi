@@ -6,6 +6,8 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
+
 from app import hardware, mchose
 from app.mchose import Link
 
@@ -37,22 +39,60 @@ def notice(kind: int, value: int) -> bytes:
     return body + bytes([mchose.checksum(body)])
 
 
+# The first and last packets the real keyboard took to set 10 minutes.
+WRITE_FIRST = "13 04 0a 00 0e 00 00 03 0a 00 00 00 00 00 14 3c 00 00 00 8c"
+WRITE_LAST = "13 04 0a 09 02 5a a5 00 00 00 00 00 00 00 00 00 00 00 00 2b"
+
+
+def block_of(lines):
+    return b"".join(mchose.parse(f)[3] for f in frames(lines))
+
+
+def settings_reply(block: bytes) -> list[bytes]:
+    """The dongle's 0x44 reply for a block: the length byte carries 0x20."""
+    out = []
+    chunks = [block[i:i + 14] for i in range(0, len(block), 14)]
+    for seq, chunk in enumerate(chunks):
+        body = bytes([0x13, 0x44, len(chunks), seq, 0x20 | len(chunk)]) + chunk.ljust(14, b"\0")
+        out.append(body + bytes([mchose.checksum(body)]))
+    return out
+
+
 class Dongle:
-    """Answers reads like the real dongle; `silent` is the hung keyboard."""
+    """Answers like the real dongle: reads, and settings writes it echoes as
+    ACKs and keeps. `silent` is the hung keyboard; `drop_ack` loses one ACK
+    for good."""
 
     def __init__(self, settings=SETTINGS):
         self.link: Link | None = None
         self.sent: list[bytes] = []
         self.silent = False
-        self.replies = {mchose.CMD_MODEL: MODEL, mchose.CMD_BATTERY: BATTERY, mchose.CMD_SETTINGS: settings}
+        self.drop_ack: int | None = None
+        self.block = bytearray(block_of(settings))
+        self._incoming = bytearray(128)
+        self.replies = {mchose.CMD_MODEL: MODEL, mchose.CMD_BATTERY: BATTERY}
 
     def write(self, message: bytes) -> None:
-        self.sent.append(bytes(message))
+        message = bytes(message)
+        self.sent.append(message)
         if self.silent:
             return
         loop = asyncio.get_running_loop()
+        if message[1] == mchose.CMD_WRITE_SETTINGS:
+            seq, length = message[3], message[4]
+            if seq == self.drop_ack:
+                return
+            self._incoming[seq * 14:seq * 14 + length] = message[5:5 + length]
+            if seq == message[2] - 1:
+                self.block = bytearray(self._incoming)
+            loop.call_soon(self.link.feed, message)  # the ACK is the packet echoed
+            return
+        if message[1] == mchose.CMD_SETTINGS:
+            reply = settings_reply(bytes(self.block))
+        else:
+            reply = frames(self.replies.get(message[1], []))
         # Out of order on purpose: the reply is joined by sequence number.
-        for frame in reversed(frames(self.replies.get(message[1], []))):
+        for frame in reversed(reply):
             loop.call_soon(self.link.feed, frame)
 
 
@@ -178,3 +218,62 @@ B: EV=120013
     assert keyboard["kinds"] == ["keyboard"]
     assert keyboard["battery"]["percent"] == 84
     assert keyboard["owner"] == "kvm"
+
+
+def test_the_simulated_settings_reply_is_the_real_one():
+    assert settings_reply(block_of(SETTINGS)) == frames(SETTINGS)
+
+
+def test_setting_the_sleep_timer_sends_what_the_real_keyboard_took():
+    dongle, link = make_link()
+    before = bytes(dongle.block)
+    asyncio.run(link.set_sleep(10))
+    writes = [m for m in dongle.sent if m[1] == mchose.CMD_WRITE_SETTINGS]
+    assert len(writes) == 10
+    assert writes[0].hex(" ") == WRITE_FIRST and writes[-1].hex(" ") == WRITE_LAST
+    assert [i for i in range(128) if dongle.block[i] != before[i]] == [9]
+    assert dongle.block[9] == 20
+    assert link.sleep_minutes == 10
+    assert link.events[-1]["event"] == "sleep timer set" and link.events[-1]["detail"] == "10 min"
+    # Read, write, read back.
+    assert [m[1] for m in dongle.sent if m[1] != mchose.CMD_WRITE_SETTINGS] == [0x44, 0x44]
+
+
+def test_the_same_value_is_not_written_again():
+    dongle, link = make_link()  # never, already
+    asyncio.run(link.set_sleep(0))
+    assert [m[1] for m in dongle.sent] == [0x44]
+    assert link.sleep_minutes == 0
+
+
+def test_a_lost_ack_stops_the_write_with_a_clear_error(monkeypatch):
+    monkeypatch.setattr(mchose, "ACK_TIMEOUT", 0.05)
+    dongle, link = make_link()
+    dongle.drop_ack = 3
+
+    async def run():
+        with pytest.raises(mchose.WriteError, match="packet 4 of 10"):
+            await link.set_sleep(5)
+
+    asyncio.run(run())
+    sent = [m[3] for m in dongle.sent if m[1] == mchose.CMD_WRITE_SETTINGS]
+    assert sent == [0, 1, 2, 3, 3, 3]  # three tries, then nothing after it
+    assert dongle.block[9] == 0 and link.sleep_minutes is None
+
+
+def test_a_silent_keyboard_is_not_written_to():
+    dongle, link = make_link()
+    dongle.silent = True
+
+    async def run():
+        with pytest.raises(mchose.WriteError, match="didn't send its settings"):
+            await link.set_sleep(5)
+
+    asyncio.run(run())
+    assert all(m[1] != mchose.CMD_WRITE_SETTINGS for m in dongle.sent)
+
+
+@pytest.mark.parametrize("minutes", [-1, 0.25, 20.5, 60, "x"])
+def test_sleep_times_outside_the_drivers_slider_are_refused(minutes):
+    with pytest.raises(ValueError):
+        mchose.sleep_value(minutes)
