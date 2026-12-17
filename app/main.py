@@ -50,6 +50,7 @@ from . import key_bindings
 from . import hotkey_actions
 from . import actions
 from . import hidpp
+from . import mchose
 from . import peers as peers_module
 from . import views
 from . import watcher
@@ -95,6 +96,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(kvm.watchdog(kvm_config.kill_hung_engine)),
         asyncio.create_task(hardware.watch_batteries()),
         asyncio.create_task(hidpp.supervise()),
+        asyncio.create_task(mchose.supervise()),
         asyncio.create_task(kvm.listen_actions(hotkey_actions.run)),
         asyncio.create_task(updates.watch(ws.manager.broadcast_nowait)),
         asyncio.create_task(downloads.watch()),
@@ -675,6 +677,14 @@ async def mouse_buttons_hand_over():
     except kvm_config.ConfigError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {**_mouse_buttons_view(), "note": note}
+
+
+# --- MCHOSE keyboards (app/mchose.py) ---
+
+@app.get("/keyboards/mchose")
+def mchose_keyboards():
+    """Battery, sleep timer, and the dongle's sleep/wake log."""
+    return {"devices": mchose.manager.devices() if mchose.manager else []}
 
 
 # --- the controller test (app/gamepad.py) ---
