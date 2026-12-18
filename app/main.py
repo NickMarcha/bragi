@@ -17,6 +17,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field, field_validator
 
 from . import access
+from . import assets
 from . import api
 from . import audio_reset
 from . import downloads
@@ -145,6 +146,7 @@ templates = Jinja2Templates(directory=str(_app_dir / "templates"))
 # The EQ bands and auto-off choices, for _headset_controls.html.
 templates.env.globals["hid"] = headset_hid
 templates.env.globals["eq_preset_store"] = eq_presets
+templates.env.globals["asset"] = assets.asset
 templates.env.filters["datetimeformat"] = lambda ts: time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 
 

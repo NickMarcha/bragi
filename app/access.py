@@ -28,7 +28,7 @@ from pydantic import BaseModel, Field
 from starlette.datastructures import Headers, QueryParams
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from . import auth, passkeys
+from . import assets, auth, passkeys
 
 _PUBLIC_PREFIXES = ("/static/",)
 _PUBLIC_PATHS = {"/login", "/auth/login", "/api/v1/help", "/favicon.ico",
@@ -205,6 +205,7 @@ class AccessMiddleware:
 
 router = APIRouter()
 templates = Jinja2Templates(directory=str(Path(__file__).parent / "templates"))
+templates.env.globals["asset"] = assets.asset
 
 
 def _safe_next(target: str | None) -> str:

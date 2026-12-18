@@ -7,13 +7,13 @@
   <title>Bragi</title>
   <link rel="icon" type="image/png" href="/static/favicon.png" />
   <link rel="apple-touch-icon" href="/static/apple-touch-icon.png" />
-  <link rel="stylesheet" href="/static/style.css" />
-  <script src="/static/htmx.min.js"></script>
-  <script src="/static/ws.js" defer></script>
-  <script src="/static/passkeys.js" defer></script>
-  <script src="/static/kvm-setup.js" defer></script>
-  <script src="/static/controller-test.js" defer></script>
-  <script src="/static/security.js" defer></script>
+  <link rel="stylesheet" href="{{ asset('style.css') }}" />
+  <script src="{{ asset('htmx.min.js') }}"></script>
+  <script src="{{ asset('ws.js') }}" defer></script>
+  <script src="{{ asset('passkeys.js') }}" defer></script>
+  <script src="{{ asset('kvm-setup.js') }}" defer></script>
+  <script src="{{ asset('controller-test.js') }}" defer></script>
+  <script src="{{ asset('security.js') }}" defer></script>
 </head>
 <body class="{{ 'viz-enabled' if viz_settings.enabled }}" data-version="{{ updates.running or '' }}">
   <header id="top-bar">
