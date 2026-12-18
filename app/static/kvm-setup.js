@@ -748,6 +748,56 @@
     }
   }
 
+  // --- MCHOSE keyboards (app/mchose.py) ----------------------------------------------
+
+  const SLEEP_CHOICES = [0, 0.5, 1, 2, 3, 5, 10, 15, 20];
+
+  function keyboardRows(device) {
+    const rows = [];
+    const battery = device.battery ? `, battery ${device.battery.percent}%` : "";
+    const state = device.answering === false ? ", not answering" : device.awake === false ? ", asleep" : "";
+    rows.push(el("li", {}, el("strong", {}, device.name), battery, state));
+    const current = device.sleep_minutes;
+    const choices = SLEEP_CHOICES.includes(current) || current == null ? SLEEP_CHOICES : [...SLEEP_CHOICES, current].sort((a, b) => a - b);
+    const sleep = el("select", { "aria-label": "Sleep timer" },
+      current == null ? [el("option", { value: "", selected: true }, "Unknown")] : [],
+      choices.map((m) => el("option", { value: String(m), selected: m === current },
+        m === 0 ? "Never sleep" : `Sleep after ${m} min`)));
+    sleep.addEventListener("change", async () => {
+      if (sleep.value === "") return;
+      sleep.disabled = true;
+      say("keyboard", "Saving…");
+      try {
+        renderKeyboard(await call("POST", "/keyboards/mchose/sleep", { node: device.node, minutes: Number(sleep.value) }));
+        say("keyboard", "Saved.");
+      } catch (err) {
+        say("keyboard", err.message, true);
+        sleep.disabled = false;
+      }
+    });
+    rows.push(el("li", { class: "kvm-hotkey" }, el("span", { class: "kvm-keys" }, "Sleep timer"), sleep));
+    const events = (device.events || []).slice(-8).reverse();
+    if (events.length) {
+      const when = (at) => new Date(at * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
+      rows.push(el("li", { class: "form-note" }, "Recent: ",
+        events.map((e) => `${when(e.at)} ${e.event}${e.detail ? ` (${e.detail})` : ""}`).join(" · ")));
+    }
+    return rows;
+  }
+
+  function renderKeyboard(view) {
+    $("#kvm-keyboard-section").hidden = !view.devices.length;
+    $("#kvm-keyboard").replaceChildren(...view.devices.flatMap(keyboardRows));
+  }
+
+  async function loadKeyboard() {
+    try {
+      renderKeyboard(await call("GET", "/keyboards/mchose"));
+    } catch (err) {
+      say("keyboard", err.message, true);
+    }
+  }
+
   $("#kvm-hand-over").addEventListener("click", async (e) => {
     if (!confirm("This turns the KVM server's own mouse-button handling off and restarts it; every computer reconnects. Go on?")) return;
     e.target.disabled = true;
@@ -980,6 +1030,7 @@
       }
       render();
       loadMouse();
+      loadKeyboard();
       loadBindings();
     } catch (err) {
       say("load", err.message, true);

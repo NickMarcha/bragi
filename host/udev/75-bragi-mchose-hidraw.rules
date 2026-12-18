@@ -1,0 +1,5 @@
+# MCHOSE keyboards' 2.4G dongle (SINOWEALTH 41e4:2004): let the input group
+# open its hidraw nodes, so Bragi can read the keyboard's battery, sleep
+# timer and sleep/wake notices (app/mchose.py). The input group can already
+# read the keyboard's evdev nodes, so this widens nothing new.
+KERNEL=="hidraw*", SUBSYSTEM=="hidraw", ATTRS{idVendor}=="41e4", ATTRS{idProduct}=="2004", MODE="0660", GROUP="input"

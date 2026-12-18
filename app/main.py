@@ -17,6 +17,7 @@ from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, Field, field_validator
 
 from . import access
+from . import assets
 from . import api
 from . import audio_reset
 from . import downloads
@@ -50,6 +51,7 @@ from . import key_bindings
 from . import hotkey_actions
 from . import actions
 from . import hidpp
+from . import mchose
 from . import peers as peers_module
 from . import views
 from . import watcher
@@ -95,6 +97,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(kvm.watchdog(kvm_config.kill_hung_engine)),
         asyncio.create_task(hardware.watch_batteries()),
         asyncio.create_task(hidpp.supervise()),
+        asyncio.create_task(mchose.supervise()),
         asyncio.create_task(kvm.listen_actions(hotkey_actions.run)),
         asyncio.create_task(updates.watch(ws.manager.broadcast_nowait)),
         asyncio.create_task(downloads.watch()),
@@ -143,6 +146,7 @@ templates = Jinja2Templates(directory=str(_app_dir / "templates"))
 # The EQ bands and auto-off choices, for _headset_controls.html.
 templates.env.globals["hid"] = headset_hid
 templates.env.globals["eq_preset_store"] = eq_presets
+templates.env.globals["asset"] = assets.asset
 templates.env.filters["datetimeformat"] = lambda ts: time.strftime("%Y-%m-%d %H:%M", time.localtime(ts))
 
 
@@ -675,6 +679,31 @@ async def mouse_buttons_hand_over():
     except kvm_config.ConfigError as exc:
         raise HTTPException(400, str(exc)) from exc
     return {**_mouse_buttons_view(), "note": note}
+
+
+# --- MCHOSE keyboards (app/mchose.py) ---
+
+@app.get("/keyboards/mchose")
+def mchose_keyboards():
+    """Battery, sleep timer, and the dongle's sleep/wake log."""
+    return {"devices": mchose.manager.devices() if mchose.manager else []}
+
+
+@app.post("/keyboards/mchose/sleep")
+async def mchose_sleep(request: Request):
+    """Set the sleep timer: {"minutes": 0 for never, or 0.5 to 20}, optional "node"."""
+    body = await request.json()
+    if mchose.manager is None:
+        raise HTTPException(503, "MCHOSE keyboards aren't running in this Bragi.")
+    try:
+        await mchose.manager.set_sleep(body["minutes"], body.get("node"))
+    except (KeyError, TypeError, ValueError) as exc:
+        raise HTTPException(400, str(exc) or "minutes") from exc
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
+    except mchose.WriteError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    return mchose_keyboards()
 
 
 # --- the controller test (app/gamepad.py) ---

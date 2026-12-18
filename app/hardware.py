@@ -182,7 +182,8 @@ def _owner(device: dict, modules: dict[str, bool]) -> str | None:
 
 def inventory(modules: dict[str, bool], proc_text: str | None = None, headsets: list[dict] | None = None,
               engine_status: dict | None = None, bluetooth: list | None = None,
-              batteries: list[dict] | None = None, now: float | None = None) -> list[dict]:
+              batteries: list[dict] | None = None, now: float | None = None,
+              mchose: list[dict] | None = None) -> list[dict]:
     """The merged list. Arguments default to reading the live sources."""
     if proc_text is None:
         try:
@@ -206,6 +207,17 @@ def inventory(modules: dict[str, bool], proc_text: str | None = None, headsets: 
         # The headset's own protocol says "yes"/"no" for charging.
         charging = b.get("charging")
         match["battery"] = _battery(b.get("percent"), charging in (True, "yes") if charging is not None else None)
+
+    for keyboard in mchose if mchose is not None else _live_mchose():
+        # The dongle's input nodes are already listed by vendor:product.
+        match = next((d for d in devices if d["bus"] == "usb" and d["vendor"].lower() == "41e4"
+                      and d["product"].lower() == "2004"), None)
+        if match is None:
+            continue
+        match["name"] = keyboard["name"]
+        match["kinds"] = {"keyboard"}
+        b = keyboard.get("battery") or {}
+        match["battery"] = _battery(b.get("percent"), None) if b else None
 
     if engine_status is None and (own := _live_hidpp()) is not None:
         status = {"hidpp": own}
@@ -257,6 +269,11 @@ def _live_headsets() -> list[dict]:
                        "battery": {"percent": view.get("battery"), "charging": view.get("charging")}
                        if view.get("battery") is not None else None})
     return result
+
+
+def _live_mchose() -> list[dict]:
+    from . import mchose
+    return mchose.manager.devices() if mchose.manager is not None else []
 
 
 def _live_hidpp() -> list[dict] | None:
