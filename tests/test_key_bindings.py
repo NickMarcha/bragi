@@ -63,3 +63,32 @@ def test_identify_reports_the_last_press_through_the_dashboard(kvm_dirs, session
     saved = client.post("/kvm/bindings", json={"bindings": [{"device": "", "code": 88, "keys": "Control+Alt+F12"}]})
     assert saved.status_code == 200 and saved.json()["bindings"][0]["sends"] == "Control+Alt+F12"
     assert client.post("/kvm/bindings", json={"bindings": [{"code": 88, "keys": "Nope"}]}).status_code == 400
+
+
+def test_a_volume_knob_can_scroll_and_the_calculator_key_has_a_name(kvm_dirs):
+    config, _ = kvm_dirs
+    knob = "SINOWEALTH MCHOSE 2.4G Wireless Consumer Control"
+    key_bindings.save([
+        {"device": knob, "code": 115, "keys": "ScrollUp"},
+        {"device": knob, "code": 114, "keys": "scrolldown"},
+        {"device": knob, "code": 140, "keys": "Control+Alt+F8", "label": "Discord mute"},
+    ])
+    saved = json.loads((config / "bindings.json").read_text())["bindings"]
+    assert saved[0] == {"device": knob, "code": 115, "send": [], "label": "ScrollUp", "wheel": 1}
+    assert saved[1]["wheel"] == -1 and saved[1]["send"] == []
+    assert "wheel" not in saved[2]
+
+    view = key_bindings.read()["bindings"]
+    assert [b["sends"] for b in view] == ["ScrollUp", "ScrollDown", "Control+Alt+F8"]
+    assert view[2]["input"] == "Calculator"
+
+    # The dashboard saves the list back as it read it: the scrolls survive.
+    key_bindings.save([{k: b[k] for k in ("device", "code", "send", "wheel", "label")} for b in view])
+    assert json.loads((config / "bindings.json").read_text())["bindings"] == saved
+
+
+def test_a_binding_has_to_send_something(kvm_dirs):
+    with pytest.raises(key_bindings.BindingError):
+        key_bindings.save([{"device": "", "code": 140, "send": [], "wheel": 0}])
+    with pytest.raises(key_bindings.BindingError):
+        key_bindings.save([{"device": "", "code": 140, "send": [], "wheel": 11}])
