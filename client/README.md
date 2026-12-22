@@ -91,6 +91,15 @@ The settings live in `%APPDATA%\bragi-client\link.env`, in the same
 `KEY=VALUE` format as Linux. The audio goes through WASAPI (NAudio) and is
 sent as VBAN.
 
+From 0.1.39 the audio starts over by itself 2 seconds after the login
+session moves between the screen and Remote Desktop, and when a device it
+uses comes back. Before that, a Remote Desktop session left the loopback
+capture running but silent until the tray app was restarted. A capture that
+plays sound but sends none is still retried three times right away, and
+after that every 30 seconds instead of never. Each restart and its reason
+goes to `%APPDATA%\bragi-client\audio.log` (rolls over at 256 KB). Rules in
+`Audio/LinkWatch.cs`.
+
 ### Discord as a stream of its own (0.1.37+, hub 0.3.37+)
 
 "Send Discord on its own (mono)" in the Audio submenu captures Discord by

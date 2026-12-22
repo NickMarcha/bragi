@@ -9,6 +9,7 @@ using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
 using NAudio.CoreAudioApi;
+using NAudio.CoreAudioApi.Interfaces;
 using NAudio.Wave;
 using NAudio.Wave.SampleProviders;
 
@@ -72,14 +73,16 @@ public sealed record CommsReport(bool Running, float Level, IReadOnlyList<AudioE
 /// Devices go away and come back (unplugged, or reopened when Voicemeeter
 /// changes a bus from WDM to MME), so a health check every half second
 /// restarts the link when a device stops, and when the captured device is
-/// playing sound but none of it reaches us.
+/// playing sound but none of it reaches us. A capture can also go silent
+/// without stopping, as it did after a Remote Desktop session, so the link
+/// also restarts when the login session moves or a device it uses comes
+/// back (LinkWatch). Why it restarted goes to audio.log (AudioLog).
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class VbanLink : IDisposable
 {
     private const int Rate = 48000, Channels = 2;
     private static readonly TimeSpan Tick = TimeSpan.FromMilliseconds(500);
-    private const int StuckTicks = 6; // 3 s of sound on the device and none captured
 
     // Changed live by SetHost (LAN fallback, bragi#81): the send loop's
     // target and the receive loop's sender filter.
@@ -93,8 +96,9 @@ public sealed class VbanLink : IDisposable
     private MMDevice? _meterDevice;
     private string? _meterId;
     private DateTime _retryAt = DateTime.MaxValue;
-    private int _stuck;
-    private int _stuckRestarts; // in a row, without sound getting through in between
+    private readonly LinkWatch _watch = new();
+    private readonly MMDeviceEnumerator? _deviceEvents;
+    private readonly DeviceNotifications? _deviceNotifications;
     private float _receiveLevel, _sendLevel, _sourceLevel, _commsLevel;
     private AppCapture? _comms;
     private bool _disposed;
@@ -126,6 +130,18 @@ public sealed class VbanLink : IDisposable
         _port = port;
         _receiveStream = receiveStream;
         _sendStream = sendStream;
+        try
+        {
+            _deviceEvents = new MMDeviceEnumerator();
+            _deviceNotifications = new DeviceNotifications(this);
+            _deviceEvents.RegisterEndpointNotificationCallback(_deviceNotifications);
+        }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidCastException)
+        {
+            _deviceEvents?.Dispose();
+            _deviceEvents = null;
+            _deviceNotifications = null; // the health check still catches most of it
+        }
         _health = new Timer(_ => HealthCheck(), null, Tick, Tick);
     }
 
@@ -160,7 +176,6 @@ public sealed class VbanLink : IDisposable
             Devices = devices;
             Problem = null;
             _retryAt = DateTime.MaxValue;
-            _stuck = 0;
             PlaybackName = devices.Playback is { } p ? NameOf(p) : null;
             CaptureName = devices.Capture is { } c ? NameOf(c) : null;
             if (devices.Playback is null && devices.Capture is null)
@@ -182,12 +197,14 @@ public sealed class VbanLink : IDisposable
             {
                 session.Stop();
                 Problem = $"UDP port {_port} is in use. Turn Voicemeeter's VBAN off (Menu > VBAN); this retries by itself.";
+                AudioLog.Write(Problem);
                 _retryAt = DateTime.UtcNow.AddSeconds(10);
             }
             catch (Exception ex) when (ex is SocketException or System.Runtime.InteropServices.COMException or InvalidOperationException or ArgumentException)
             {
                 session.Stop();
                 Problem = $"Audio didn't start ({ex.Message.Trim()}); trying again.";
+                AudioLog.Write(Problem);
                 _retryAt = DateTime.UtcNow.AddSeconds(5);
             }
         }
@@ -243,14 +260,62 @@ public sealed class VbanLink : IDisposable
             }
             StopSession();
             Problem = $"{what} stopped; restarting.";
+            AudioLog.Write(Problem);
             _retryAt = DateTime.UtcNow.AddSeconds(2);
         }
         Changed?.Invoke();
     }
 
+    /// <summary>From Windows' device notifications (any thread): one of our devices is usable again.</summary>
+    private void DeviceBecameActive(string id)
+    {
+        lock (_lock)
+        {
+            if (_disposed)
+            {
+                return;
+            }
+            if (string.Equals(id, Devices.Capture, StringComparison.OrdinalIgnoreCase))
+            {
+                _watch.DeviceReturned(CaptureName ?? "the captured device", DateTime.UtcNow);
+            }
+            else if (string.Equals(id, Devices.Playback, StringComparison.OrdinalIgnoreCase))
+            {
+                _watch.DeviceReturned(PlaybackName ?? "the playback device", DateTime.UtcNow);
+            }
+        }
+    }
+
+    /// <summary>Windows' audio device notifications. Called on Windows' threads; must not block.</summary>
+    private sealed class DeviceNotifications(VbanLink link) : IMMNotificationClient
+    {
+        public void OnDeviceStateChanged(string deviceId, DeviceState newState)
+        {
+            if (newState == DeviceState.Active)
+            {
+                link.DeviceBecameActive(deviceId);
+            }
+        }
+
+        public void OnDeviceAdded(string pwstrDeviceId) => link.DeviceBecameActive(pwstrDeviceId);
+
+        public void OnDeviceRemoved(string deviceId)
+        {
+        }
+
+        public void OnDefaultDeviceChanged(DataFlow flow, Role role, string defaultDeviceId)
+        {
+        }
+
+        public void OnPropertyValueChanged(string pwstrDeviceId, PropertyKey key)
+        {
+        }
+    }
+
     private void HealthCheck()
     {
         AudioDevices? restart = null;
+        string? restartReason = null;
         bool changed;
         lock (_lock)
         {
@@ -266,41 +331,40 @@ public sealed class VbanLink : IDisposable
             _sourceLevel = SourcePeak();
             _commsLevel = _comms?.TakePeak() ?? 0;
 
-            // Sound on the captured device, nothing reaching us: the capture
-            // is stuck on a device that was reopened. Start it again.
-            if (session is not null && Devices.Capture is not null && _sourceLevel > 0.01f && _sendLevel < 0.0005f)
+            // A Remote Desktop session taking the login session over (or
+            // giving it back), a device coming back, or sound on the captured
+            // device with nothing reaching us: start again (LinkWatch).
+            var now = DateTime.UtcNow;
+            if (WindowsSession.Current() is { } place)
             {
-                if (++_stuck >= StuckTicks && _stuckRestarts < 3)
-                {
-                    _stuckRestarts++;
-                    restart = Devices;
-                }
-                else if (_stuck >= StuckTicks && Problem is null)
-                {
-                    Problem = $"Sound plays on {CaptureName ?? "the device"}, but none of it can be captured. Is something using it in exclusive mode?";
-                }
+                _watch.SessionIs(place, now);
             }
-            else
-            {
-                _stuck = 0;
-                if (_sendLevel >= 0.0005f)
-                {
-                    _stuckRestarts = 0;
-                    if (Problem?.StartsWith("Sound plays on", StringComparison.Ordinal) == true)
-                    {
-                        Problem = null;
-                    }
-                }
-            }
-            if (DateTime.UtcNow >= _retryAt)
+            var verdict = _watch.Tick(now, session is not null && Devices.Capture is not null, _sourceLevel, _sendLevel);
+            if (verdict.RestartReason is { } why)
             {
                 restart = Devices;
+                restartReason = why;
+            }
+            else if (verdict.Stuck && Problem is null)
+            {
+                Problem = $"Sound plays on {CaptureName ?? "the device"}, but none of it can be captured. Is something using it in exclusive mode?";
+                AudioLog.Write(Problem);
+            }
+            else if (!verdict.Stuck && _sendLevel >= 0.0005f && Problem?.StartsWith("Sound plays on", StringComparison.Ordinal) == true)
+            {
+                Problem = null;
+            }
+            if (now >= _retryAt)
+            {
+                restart = Devices;
+                restartReason ??= "retrying after: " + (Problem ?? "a failed start");
             }
             changed = before != (Bars(_receiveLevel), Bars(_sendLevel), Bars(_sourceLevel), Receiving, Bars(_commsLevel),
                 _comms?.ProcessId, _comms?.PlayingOn.Count, _comms?.Problem);
         }
         if (restart is not null)
         {
+            AudioLog.Write("Restarting the audio: " + restartReason);
             Apply(restart);
         }
         else if (changed)
@@ -348,6 +412,17 @@ public sealed class VbanLink : IDisposable
         lock (_lock)
         {
             _disposed = true;
+            if (_deviceEvents is not null && _deviceNotifications is not null)
+            {
+                try
+                {
+                    _deviceEvents.UnregisterEndpointNotificationCallback(_deviceNotifications);
+                }
+                catch (System.Runtime.InteropServices.COMException)
+                {
+                }
+                _deviceEvents.Dispose();
+            }
             StopSession();
             _comms?.Dispose();
             _comms = null;
