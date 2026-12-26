@@ -100,6 +100,11 @@ after that every 30 seconds instead of never. Each restart and its reason
 goes to `%APPDATA%\bragi-client\audio.log` (rolls over at 256 KB). Rules in
 `Audio/LinkWatch.cs`.
 
+While the audio check runs it writes the time to
+`%APPDATA%\bragi-client\audio.alive` every 30 seconds (0.1.40+). If the app
+runs but that file is minutes old, the audio hangs: restart the app. A
+watchdog can check the same thing.
+
 ### Discord as a stream of its own (0.1.37+, hub 0.3.37+)
 
 "Send Discord on its own (mono)" in the Audio submenu captures Discord by

@@ -128,7 +128,7 @@ public partial class App : Application
         NativeMenuItem? audioItem = null;
         if (OperatingSystem.IsWindows() && config is { VbanPort: { } port, VbanStreamSend: { } fromHost, VbanStreamReceive: { } toHost })
         {
-            _audio = new Audio.VbanLink(config.BragiHostIp, port, fromHost, toHost);
+            _audio = new Audio.VbanLink(config.BragiHostIp, port, fromHost, toHost, Audio.AudioAlive.FilePath);
             _audio.Apply(Audio.AudioDevices.Load());
             audioItem = new AudioMenu(_audio).Item;
             // Which audio groups go as streams of their own (bragi#93): told

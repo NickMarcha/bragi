@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -77,6 +78,12 @@ public sealed record CommsReport(bool Running, float Level, IReadOnlyList<AudioE
 /// without stopping, as it did after a Remote Desktop session, so the link
 /// also restarts when the login session moves or a device it uses comes
 /// back (LinkWatch). Why it restarted goes to audio.log (AudioLog).
+///
+/// Only the menu and the health check may take _lock. A restart holds it
+/// while it calls into Windows, so NAudio's threads and Windows' device
+/// notifications leave a note in _events instead, which the next health check
+/// reads. When they waited for the lock themselves, a Remote Desktop session
+/// could leave both sides waiting for good.
 /// </summary>
 [SupportedOSPlatform("windows")]
 public sealed class VbanLink : IDisposable
@@ -90,8 +97,14 @@ public sealed class VbanLink : IDisposable
     private readonly int _port;
     private readonly string _receiveStream; // what the host sends us
     private readonly string _sendStream;    // what we send the host
-    private readonly object _lock = new();
+    internal readonly object _lock = new();
+    private readonly ConcurrentQueue<Action> _events = new(); // run under _lock by the health check
     private readonly Timer _health;
+    private readonly string? _aliveFile;
+    private DateTime _nextAlive = DateTime.MinValue;
+    private int _checking;
+    private long _checkStarted;
+    private bool _hangLogged;
     private Session? _session;
     private MMDevice? _meterDevice;
     private string? _meterId;
@@ -124,12 +137,13 @@ public sealed class VbanLink : IDisposable
     /// <summary>Raised from any thread when the report may have changed.</summary>
     public event Action? Changed;
 
-    public VbanLink(string host, int port, string receiveStream, string sendStream)
+    public VbanLink(string host, int port, string receiveStream, string sendStream, string? aliveFile = null)
     {
         _host = IPAddress.Parse(host);
         _port = port;
         _receiveStream = receiveStream;
         _sendStream = sendStream;
+        _aliveFile = aliveFile;
         try
         {
             _deviceEvents = new MMDeviceEnumerator();
@@ -249,42 +263,31 @@ public sealed class VbanLink : IDisposable
         }
     }
 
-    /// <summary>A device stopped under us: start over shortly (from the health check).</summary>
-    private void SessionFailed(Session session, string what)
+    /// <summary>A device stopped under us (from NAudio's threads): start over shortly. Must not block.</summary>
+    internal void SessionFailed(Session session, string what) => _events.Enqueue(() =>
     {
-        lock (_lock)
+        if (_session != session)
         {
-            if (_session != session || _disposed)
-            {
-                return; // already replaced or stopped on purpose
-            }
-            StopSession();
-            Problem = $"{what} stopped; restarting.";
-            AudioLog.Write(Problem);
-            _retryAt = DateTime.UtcNow.AddSeconds(2);
+            return; // already replaced or stopped on purpose
         }
-        Changed?.Invoke();
-    }
+        StopSession();
+        Problem = $"{what} stopped; restarting.";
+        AudioLog.Write(Problem);
+        _retryAt = DateTime.UtcNow.AddSeconds(2);
+    });
 
-    /// <summary>From Windows' device notifications (any thread): one of our devices is usable again.</summary>
-    private void DeviceBecameActive(string id)
+    /// <summary>From Windows' device notifications: one of our devices is usable again. Must not block.</summary>
+    internal void DeviceBecameActive(string id) => _events.Enqueue(() =>
     {
-        lock (_lock)
+        if (string.Equals(id, Devices.Capture, StringComparison.OrdinalIgnoreCase))
         {
-            if (_disposed)
-            {
-                return;
-            }
-            if (string.Equals(id, Devices.Capture, StringComparison.OrdinalIgnoreCase))
-            {
-                _watch.DeviceReturned(CaptureName ?? "the captured device", DateTime.UtcNow);
-            }
-            else if (string.Equals(id, Devices.Playback, StringComparison.OrdinalIgnoreCase))
-            {
-                _watch.DeviceReturned(PlaybackName ?? "the playback device", DateTime.UtcNow);
-            }
+            _watch.DeviceReturned(CaptureName ?? "the captured device", DateTime.UtcNow);
         }
-    }
+        else if (string.Equals(id, Devices.Playback, StringComparison.OrdinalIgnoreCase))
+        {
+            _watch.DeviceReturned(PlaybackName ?? "the playback device", DateTime.UtcNow);
+        }
+    });
 
     /// <summary>Windows' audio device notifications. Called on Windows' threads; must not block.</summary>
     private sealed class DeviceNotifications(VbanLink link) : IMMNotificationClient
@@ -312,7 +315,37 @@ public sealed class VbanLink : IDisposable
         }
     }
 
-    private void HealthCheck()
+    /// <summary>The timer's tick. Skipped while the last one still runs, so a
+    /// check stuck in Windows costs one thread and not one more every tick.</summary>
+    internal void HealthCheck()
+    {
+        if (Interlocked.CompareExchange(ref _checking, 1, 0) != 0)
+        {
+            if (!_hangLogged && Environment.TickCount64 - Volatile.Read(ref _checkStarted) > 30_000)
+            {
+                _hangLogged = true;
+                AudioLog.Write("The audio check has been stuck for 30 s; restart the app if there's no sound.");
+            }
+            return;
+        }
+        try
+        {
+            Volatile.Write(ref _checkStarted, Environment.TickCount64);
+            Check();
+            _hangLogged = false;
+            if (_aliveFile is not null && DateTime.UtcNow >= _nextAlive)
+            {
+                _nextAlive = DateTime.UtcNow + AudioAlive.Every;
+                AudioAlive.Write(_aliveFile, DateTime.Now);
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _checking, 0);
+        }
+    }
+
+    private void Check()
     {
         AudioDevices? restart = null;
         string? restartReason = null;
@@ -325,6 +358,11 @@ public sealed class VbanLink : IDisposable
             }
             var before = (Bars(_receiveLevel), Bars(_sendLevel), Bars(_sourceLevel), Receiving, Bars(_commsLevel),
                 _comms?.ProcessId, _comms?.PlayingOn.Count, _comms?.Problem);
+            var problemBefore = Problem;
+            while (_events.TryDequeue(out var handle))
+            {
+                handle();
+            }
             var session = _session;
             _receiveLevel = session?.TakeReceivePeak() ?? 0;
             _sendLevel = session?.TakeSendPeak() ?? 0;
@@ -359,7 +397,7 @@ public sealed class VbanLink : IDisposable
                 restart = Devices;
                 restartReason ??= "retrying after: " + (Problem ?? "a failed start");
             }
-            changed = before != (Bars(_receiveLevel), Bars(_sendLevel), Bars(_sourceLevel), Receiving, Bars(_commsLevel),
+            changed = Problem != problemBefore || before != (Bars(_receiveLevel), Bars(_sendLevel), Bars(_sourceLevel), Receiving, Bars(_commsLevel),
                 _comms?.ProcessId, _comms?.PlayingOn.Count, _comms?.Problem);
         }
         if (restart is not null)
@@ -444,7 +482,7 @@ public sealed class VbanLink : IDisposable
     /// threads touch lives here, so stopping a session can't pull state out
     /// from under a callback that's still finishing.
     /// </summary>
-    private sealed class Session
+    internal sealed class Session
     {
         private readonly VbanLink _link;
         private readonly CancellationTokenSource _stop = new();
@@ -644,39 +682,36 @@ public sealed class VbanLink : IDisposable
         {
             _stopping = true;
             _stop.Cancel();
-            if (_capture is not null)
+            if (_capture is { } capture)
             {
-                _capture.DataAvailable -= OnCaptured;
+                capture.DataAvailable -= OnCaptured;
+                Discard(capture.StopRecording, capture);
+            }
+            if (_output is { } output)
+            {
+                Discard(output.Stop, output);
+            }
+            _udp?.Dispose(); // now, so the next session can have the port
+            _capture = null;
+            _output = null;
+            _udp = null;
+        }
+
+        /// <summary>Stops and disposes off the caller's thread. Both wait for
+        /// NAudio's audio thread, and the caller holds the link's lock.</summary>
+        private static void Discard(Action stop, IDisposable device) => _ = Task.Run(() =>
+        {
+            foreach (var step in new[] { stop, device.Dispose })
+            {
                 try
                 {
-                    _capture.StopRecording();
+                    step();
                 }
                 catch (Exception)
                 {
                     // already stopped or the device went away
                 }
-                // Disposing waits for the capture thread; do it off the caller's thread
-                // (which may hold the link's lock while a callback is finishing).
-                var capture = _capture;
-                _ = Task.Run(capture.Dispose);
             }
-            if (_output is not null)
-            {
-                var output = _output;
-                try
-                {
-                    output.Stop();
-                }
-                catch (Exception)
-                {
-                    // the device went away
-                }
-                _ = Task.Run(output.Dispose);
-            }
-            _udp?.Dispose();
-            _capture = null;
-            _output = null;
-            _udp = null;
-        }
+        });
     }
 }
